@@ -319,3 +319,63 @@ def test_roundtrip_custom_filename(tmp_path):
         torch.testing.assert_close(
             original.state_dict()[key], loaded.state_dict()[key]
         )
+
+
+# ---------------------------------------------------------------------------
+# Wrapped-config compatibility
+#
+# Training callbacks (e.g. ``SaveCkptCallback`` in scripts/train/{lewm,pldm,
+# prejepa}.py) historically save the full training cfg as ``config.json``,
+# without passing ``config_key='model'`` to ``save_pretrained``. The model's
+# ``_target_`` ends up nested under ``cfg.model`` instead of at the top level.
+# Without the extraction logic, ``instantiate(config)`` returns a dict (not a
+# model) and ``model.load_state_dict(...)`` crashes with
+# ``ConfigAttributeError: Missing key load_state_dict``.
+# ---------------------------------------------------------------------------
+
+
+def _make_wrapped_checkpoint(tmp_path: Path, run_name: str, model: nn.Module) -> Path:
+    """Write a checkpoint where config.json is a full training cfg (model nested)."""
+    run_dir = _ckpt_root(tmp_path) / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), run_dir / 'weights.pt')
+    wrapped = {
+        'model': TINY_CONFIG,
+        'trainer': {'max_epochs': 100},
+        'wm': {'history_size': 3},
+    }
+    (run_dir / 'config.json').write_text(json.dumps(wrapped))
+    return run_dir
+
+
+def test_load_pretrained_extracts_model_subconfig(tmp_path):
+    _make_wrapped_checkpoint(tmp_path, 'wrapped_run', TinyModel())
+    with patch('hydra.utils.instantiate') as mock_inst:
+        mock_inst.return_value = TinyModel()
+        load_pretrained('wrapped_run/weights.pt', cache_dir=tmp_path)
+    # instantiate must receive the inner model subconfig, not the wrapper
+    received = mock_inst.call_args[0][0]
+    assert received['_target_'] == TINY_CONFIG['_target_']
+    assert 'trainer' not in received
+    assert 'wm' not in received
+
+
+def test_load_pretrained_wrapped_roundtrip_weights_match(tmp_path):
+    original = TinyModel()
+    _make_wrapped_checkpoint(tmp_path, 'wrapped_run', original)
+    with patch('hydra.utils.instantiate', return_value=TinyModel()):
+        loaded = load_pretrained('wrapped_run', cache_dir=tmp_path)
+    for key in original.state_dict():
+        torch.testing.assert_close(
+            original.state_dict()[key], loaded.state_dict()[key]
+        )
+
+
+def test_load_pretrained_top_level_target_unchanged(tmp_path):
+    """Configs already shaped as a model (top-level _target_) must still work."""
+    _make_checkpoint(tmp_path, 'flat_run', TinyModel())
+    with patch('hydra.utils.instantiate') as mock_inst:
+        mock_inst.return_value = TinyModel()
+        load_pretrained('flat_run/weights.pt', cache_dir=tmp_path)
+    received = mock_inst.call_args[0][0]
+    assert received['_target_'] == TINY_CONFIG['_target_']

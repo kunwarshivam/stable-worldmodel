@@ -88,6 +88,19 @@ def load_pretrained(name: str, cache_dir: str = None, extra_args=None):
                 d = d.setdefault(part, {})
             d[parts[-1]] = value
 
+    # Training callbacks historically save the full training cfg as config.json,
+    # which has no top-level ``_target_`` but nests the model under ``model``.
+    # Extract that subconfig so ``instantiate`` returns the model rather than a
+    # dict. Configs already shaped as a model (top-level ``_target_``) are
+    # unchanged.
+    if (
+        isinstance(config, dict)
+        and '_target_' not in config
+        and isinstance(config.get('model'), dict)
+        and '_target_' in config['model']
+    ):
+        config = config['model']
+
     model = instantiate(config)
     model.load_state_dict(state_dict)
     return model
